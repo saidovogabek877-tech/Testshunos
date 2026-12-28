@@ -1,8 +1,10 @@
 import asyncio
 import json
 import os
+import re
 import time
 from io import BytesIO
+from datetime import datetime, timezone, timedelta
 
 import openpyxl
 from aiogram import Bot, Dispatcher, F
@@ -11,552 +13,761 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    BufferedInputFile,
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
+    Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardRemove, InlineKeyboardMarkup, InlineKeyboardButton,
+    BufferedInputFile
 )
 
 import database as db
 
-# SHU IKKI QATORNI O'ZINGIZNIKIGA ALMASHTIRING:
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9203642186:AAH04oTriPbP4GiYRY-Bkho-S5N2OrNAgEA")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5607350126"))
+UZ_TZ = timezone(timedelta(hours=5))
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
 
-class AddTestState(StatesGroup):
-    waiting_title = State()
-    waiting_time = State()
-    waiting_attempts = State()
-    waiting_questions = State()
+def local_now():
+    return datetime.now(UZ_TZ)
 
 
-class AddChannelState(StatesGroup):
-    waiting_data = State()
+def local_text():
+    return local_now().strftime("%d.%m.%Y %H:%M:%S")
 
 
-class BanState(StatesGroup):
-    waiting_user_id = State()
+def is_admin(user_id):
+    return user_id == ADMIN_ID
 
 
-class BroadcastState(StatesGroup):
-    waiting_message = State()
+class Register(StatesGroup):
+    first_name = State()
+    last_name = State()
+    phone = State()
 
 
-# ----------------- YORDAMCHI TUGMALAR -----------------
-def main_menu(user_id: int):
-    buttons = [
-        [InlineKeyboardButton(text="📝 Test ishlash", callback_data="list_tests")],
-        [InlineKeyboardButton(text="📊 Mening natijalarim", callback_data="my_results")],
+class CreateTest(StatesGroup):
+    title = State()
+    time_limit = State()
+    attempts = State()
+    questions = State()
+
+
+class AdminInput(StatesGroup):
+    ban_id = State()
+    channel = State()
+    broadcast = State()
+
+
+def main_keyboard(user_id):
+    rows = [
+        [KeyboardButton(text="📝 Test ishlash")],
+        [KeyboardButton(text="📊 Mening natijalarim")]
     ]
-    if user_id == ADMIN_ID:
-        buttons.append([InlineKeyboardButton(text="⚙️ Admin Panel", callback_data="admin_panel")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    if is_admin(user_id):
+        rows.append([KeyboardButton(text="⚙️ Admin panel")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
-def admin_menu():
+def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Yangi test qo‘shish", callback_data="adm_add_test")],
-        [InlineKeyboardButton(text="📋 Testlarni boshqarish", callback_data="adm_tests")],
-        [InlineKeyboardButton(text="📢 Majburiy obuna kanallari", callback_data="adm_channels")],
+        [InlineKeyboardButton(text="➕ Test yaratish", callback_data="adm_create")],
+        [InlineKeyboardButton(text="📚 Testlarni boshqarish", callback_data="adm_tests")],
+        [InlineKeyboardButton(text="🏆 Test reytinglari", callback_data="adm_rankings")],
+        [InlineKeyboardButton(text="👥 Obunachilar", callback_data="adm_users")],
+        [InlineKeyboardButton(text="📈 Statistika", callback_data="adm_stats")],
+        [InlineKeyboardButton(text="📥 Excel eksport", callback_data="adm_excel")],
+        [InlineKeyboardButton(text="📢 Xabar yuborish", callback_data="adm_broadcast")],
         [InlineKeyboardButton(text="🚫 Foydalanuvchini bloklash", callback_data="adm_ban")],
-        [InlineKeyboardButton(text="📊 Statistika", callback_data="adm_stats")],
-        [InlineKeyboardButton(text="📥 Natijalarni Excel yuklash", callback_data="adm_export")],
-        [InlineKeyboardButton(text="📢 Xabar tarqatish (Rassilka)", callback_data="adm_broadcast")],
-        [InlineKeyboardButton(text="⬅️ Asosiy menyu", callback_data="home")],
+        [InlineKeyboardButton(text="📣 Majburiy kanallar", callback_data="adm_channels")]
     ])
 
 
-def sub_keyboard(channels: list):
-    kb = [[InlineKeyboardButton(text=f"➕ {ch['title']}", url=ch["url"])] for ch in channels]
-    kb.append([InlineKeyboardButton(text="✅ Obuna bo‘ldim", callback_data="check_sub")])
-    return InlineKeyboardMarkup(inline_keyboard=kb)
+def registration_complete(user_id):
+    user = db.get_user(user_id)
+    return bool(user and user["first_name"] and user["last_name"] and user["phone"])
 
 
-def question_keyboard(test_id: int, idx: int, total: int, selected: str | None):
-    opts = ["A", "B", "C", "D"]
-    opt_row = [
-        InlineKeyboardButton(
-            text=f"✅ {o}" if selected == o else o,
-            callback_data=f"ans:{test_id}:{idx}:{o}"
-        )
-        for o in opts
-    ]
-    nav_row = []
-    if idx > 0:
-        nav_row.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"q:{test_id}:{idx-1}"))
-    if idx < total - 1:
-        nav_row.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"q:{test_id}:{idx+1}"))
-
-    kb = [opt_row]
-    if nav_row:
-        kb.append(nav_row)
-    kb.append([InlineKeyboardButton(text="🏁 Testni yakunlash", callback_data=f"finish:{test_id}")])
-    return InlineKeyboardMarkup(inline_keyboard=kb)
+async def begin_registration(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(Register.first_name)
+    await message.answer(
+        "Assalomu alaykum! Testşunos botidan foydalanish uchun ro‘yxatdan o‘ting.\n\n"
+        "Ismingizni kiriting:",
+        reply_markup=ReplyKeyboardRemove()
+    )
 
 
-async def check_subscription(user_id: int) -> list:
-    if user_id == ADMIN_ID:
-        return []
-    not_subscribed = []
-    for ch in db.get_channels():
+async def check_subscriptions(user_id):
+    for channel in db.get_channels():
         try:
-            member = await bot.get_chat_member(ch["chat_id"], user_id)
+            member = await bot.get_chat_member(channel["chat_id"], user_id)
             if member.status in ("left", "kicked"):
-                not_subscribed.append(ch)
+                return False
         except Exception:
-            continue
-    return not_subscribed
+            return False
+    return True
 
 
-# ----------------- START & ASOSIY MENYU -----------------
+async def ask_subscription(message: Message):
+    channels = db.get_channels()
+    rows = []
+    for ch in channels:
+        rows.append([InlineKeyboardButton(text=ch["title"], url=ch["url"])])
+    rows.append([InlineKeyboardButton(text="✅ Tekshirish", callback_data="check_subs")])
+    await message.answer(
+        "Botdan foydalanish uchun quyidagi kanal(lar)ga obuna bo‘ling:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+
+
+async def ensure_access(message: Message):
+    uid = message.from_user.id
+    if db.is_banned(uid):
+        await message.answer("Sizning botdan foydalanishingiz cheklangan.")
+        return False
+    if not registration_complete(uid):
+        await begin_registration(message, dp.fsm.get_context(bot=bot, chat_id=uid, user_id=uid))
+        return False
+    if not await check_subscriptions(uid):
+        await ask_subscription(message)
+        return False
+    return True
+
+
 @dp.message(Command("start"))
-async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()
-    db.add_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
-    if db.is_banned(message.from_user.id):
-        return await message.answer("Siz botdan bloklangansiz.")
-    await message.answer(
-        f"Assalomu alaykum, <b>{message.from_user.full_name}</b>!\n"
-        "Test ishlash uchun quyidagi tugmalardan birini tanlang:",
-        parse_mode="HTML",
-        reply_markup=main_menu(message.from_user.id),
-    )
-
-
-@dp.message(Command("admin"))
-async def cmd_admin(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+async def start_cmd(message: Message, state: FSMContext):
+    user = message.from_user
+    db.add_user(user.id, user.full_name, user.username or "")
+    if db.is_banned(user.id):
+        await message.answer("Sizning botdan foydalanishingiz cheklangan.")
         return
+    if not registration_complete(user.id):
+        await begin_registration(message, state)
+        return
+    if not await check_subscriptions(user.id):
+        await ask_subscription(message)
+        return
+    await message.answer(
+        f"Assalomu alaykum, {user.first_name}! 👋\n\n"
+        "Xush kelibsiz! Bu yerda testlarda qatnashishingiz, natijalaringizni "
+        "kuzatishingiz mumkin.\n\nKerakli bo‘limni tanlang:",
+        reply_markup=main_keyboard(user.id)
+    )
+
+
+@dp.message(Register.first_name)
+async def reg_first(message: Message, state: FSMContext):
+    value = message.text.strip() if message.text else ""
+    if len(value) < 2 or len(value) > 40:
+        await message.answer("Ismingizni to‘g‘ri kiriting.")
+        return
+    await state.update_data(first_name=value)
+    await state.set_state(Register.last_name)
+    await message.answer("Familiyangizni kiriting:")
+
+
+@dp.message(Register.last_name)
+async def reg_last(message: Message, state: FSMContext):
+    value = message.text.strip() if message.text else ""
+    if len(value) < 2 or len(value) > 50:
+        await message.answer("Familiyangizni to‘g‘ri kiriting.")
+        return
+    await state.update_data(last_name=value)
+    await state.set_state(Register.phone)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📱 Telefon raqamni yuborish", request_contact=True)]],
+        resize_keyboard=True, one_time_keyboard=True
+    )
+    await message.answer(
+        "Telefon raqamingizni yuborish uchun pastdagi tugmani bosing.",
+        reply_markup=kb
+    )
+
+
+@dp.message(Register.phone, F.contact)
+async def reg_phone(message: Message, state: FSMContext):
+    contact = message.contact
+    if contact.user_id != message.from_user.id:
+        await message.answer("Iltimos, o‘zingizga tegishli telefon raqamni yuboring.")
+        return
+    data = await state.get_data()
+    db.save_registration(
+        message.from_user.id, data["first_name"], data["last_name"],
+        contact.phone_number, message.from_user.username or ""
+    )
     await state.clear()
-    await message.answer("⚙️ <b>Admin Panel</b>", parse_mode="HTML", reply_markup=admin_menu())
-
-
-@dp.callback_query(F.data == "home")
-async def cb_home(call: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await call.message.edit_text("Asosiy menyu:", reply_markup=main_menu(call.from_user.id))
-
-
-@dp.callback_query(F.data == "check_sub")
-async def cb_check_sub(call: CallbackQuery):
-    missing = await check_subscription(call.from_user.id)
-    if missing:
-        return await call.answer("Hali hamma kanallarga obuna bo‘lmadingiz!", show_alert=True)
-    await call.message.edit_text("✅ Obuna tasdiqlandi! Asosiy menyu:", reply_markup=main_menu(call.from_user.id))
-
-
-# ----------------- FOYDALANUVCHI: TEST ISHLASH -----------------
-@dp.callback_query(F.data == "list_tests")
-async def cb_list_tests(call: CallbackQuery):
-    if db.is_banned(call.from_user.id):
-        return await call.answer("Siz bloklangansiz.", show_alert=True)
-    missing = await check_subscription(call.from_user.id)
-    if missing:
-        return await call.message.edit_text(
-            "Test ishlash uchun avval quyidagi kanallarga obuna bo‘ling:",
-            reply_markup=sub_keyboard(missing)
-        )
-    tests = db.get_active_tests()
-    if not tests:
-        return await call.answer("Hozircha faol testlar yo‘q.", show_alert=True)
-    kb = [
-        [InlineKeyboardButton(text=f"{t['title']} ({t['q_count']} ta savol)", callback_data=f"start_test:{t['id']}")]
-        for t in tests
-    ]
-    kb.append([InlineKeyboardButton(text="⬅️ Ortga", callback_data="home")])
-    await call.message.edit_text("Ishlamoqchi bo‘lgan testingizni tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-
-
-@dp.callback_query(F.data.startswith("start_test:"))
-async def cb_start_test(call: CallbackQuery, state: FSMContext):
-    test_id = int(call.data.split(":")[1])
-    test = db.get_test(test_id)
-    questions = db.get_questions(test_id)
-    if not test or not questions:
-        return await call.answer("Bu testda savollar yo‘q.", show_alert=True)
-
-    attempts = db.get_user_attempts(call.from_user.id, test_id)
-    if test["max_attempts"] > 0 and attempts >= test["max_attempts"]:
-        return await call.answer(
-            f"Siz bu test uchun barcha ({test['max_attempts']} ta) urinishlardan foydalangansiz!",
-            show_alert=True
-        )
-
-    time_limit_sec = test["time_limit_min"] * 60
-    now = time.time()
-    await state.update_data(
-        test_id=test_id,
-        answers={},
-        start_time=now,
-        end_time=(now + time_limit_sec) if time_limit_sec > 0 else 0
-    )
-    await send_question(call, state, test_id, 0)
-
-
-async def send_question(call: CallbackQuery, state: FSMContext, test_id: int, idx: int):
-    questions = db.get_questions(test_id)
-    q = questions[idx]
-    data = await state.get_data()
-    answers = data.get("answers", {})
-    selected = answers.get(str(q["id"]))
-
-    end_time = data.get("end_time", 0)
-    time_line = ""
-    if end_time > 0:
-        left = int(end_time - time.time())
-        if left <= 0:
-            await call.answer("⏰ Vaqt tugadi! Test avtomatik yakunlandi.", show_alert=True)
-            return await cb_finish(call, state)
-        time_line = f"⏳ Qolgan vaqt: <b>{left // 60} daq {left % 60} son</b>\n"
-
-    text = (
-        f"{time_line}"
-        f"<b>Savol {idx + 1}/{len(questions)}</b>  (Belgilangan: {len(answers)}/{len(questions)})\n\n"
-        f"{q['text']}\n\n"
-        f"A) {q['opt_a']}\n"
-        f"B) {q['opt_b']}\n"
-        f"C) {q['opt_c']}\n"
-        f"D) {q['opt_d']}"
-    )
-    await call.message.edit_text(
-        text,
-        parse_mode="HTML",
-        reply_markup=question_keyboard(test_id, idx, len(questions), selected)
+    if not await check_subscriptions(message.from_user.id):
+        await ask_subscription(message)
+        return
+    await message.answer(
+        "✅ Ro‘yxatdan muvaffaqiyatli o‘tdingiz!\n\nEndi botdan foydalanishingiz mumkin.",
+        reply_markup=main_keyboard(message.from_user.id)
     )
 
 
-@dp.callback_query(F.data.startswith("ans:"))
-async def cb_answer(call: CallbackQuery, state: FSMContext):
-    _, test_id, idx, opt = call.data.split(":")
-    test_id, idx = int(test_id), int(idx)
-    questions = db.get_questions(test_id)
-    q = questions[idx]
-
-    data = await state.get_data()
-    answers = data.get("answers", {})
-    answers[str(q["id"])] = opt
-    await state.update_data(answers=answers)
-
-    await call.answer(f"{idx+1}-savol: {opt} belgilandi")
-    next_idx = idx + 1 if idx < len(questions) - 1 else idx
-    await send_question(call, state, test_id, next_idx)
+@dp.message(Register.phone)
+async def reg_phone_invalid(message: Message):
+    await message.answer("Telefon raqamingizni tugma orqali yuboring.")
 
 
-@dp.callback_query(F.data.startswith("q:"))
-async def cb_nav(call: CallbackQuery, state: FSMContext):
-    _, test_id, idx = call.data.split(":")
-    await send_question(call, state, int(test_id), int(idx))
+@dp.callback_query(F.data == "check_subs")
+async def check_subs_callback(call: CallbackQuery):
+    if not await check_subscriptions(call.from_user.id):
+        await call.answer("Hali barcha kanallarga obuna bo‘lmagansiz.", show_alert=True)
+        return
+    await call.message.answer("✅ Obuna tasdiqlandi. Menyudan foydalanishingiz mumkin.",
+                              reply_markup=main_keyboard(call.from_user.id))
+    await call.answer()
 
 
-@dp.callback_query(F.data.startswith("finish:"))
-async def cb_finish(call: CallbackQuery, state: FSMContext):
-    test_id = int(call.data.split(":")[1])
-    questions = db.get_questions(test_id)
-    data = await state.get_data()
-    answers = data.get("answers", {})
-    spent = int(time.time() - data.get("start_time", time.time()))
+@dp.message(F.text == "⚙️ Admin panel")
+async def admin_panel_message(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("⚙️ Admin panel", reply_markup=admin_keyboard())
 
-    correct_count = 0
-    mistakes = []
-    for i, q in enumerate(questions, start=1):
-        user_ans = answers.get(str(q["id"]), "—")
-        if user_ans == q["correct"]:
-            correct_count += 1
+
+@dp.callback_query(F.data.startswith("adm_"))
+async def admin_callbacks(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Bu bo‘lim faqat admin uchun.", show_alert=True)
+        return
+    action = call.data
+
+    if action == "adm_create":
+        await state.set_state(CreateTest.title)
+        await call.message.answer("Yangi test nomini yuboring:")
+    elif action == "adm_tests":
+        tests = db.get_all_tests()
+        if not tests:
+            await call.message.answer("Hozircha testlar mavjud emas.")
         else:
-            mistakes.append(f"{i}-savol: siz <b>{user_ans}</b> | to‘g‘ri <b>{q['correct']}</b>")
-
-    percent = db.save_result(
-        call.from_user.id, test_id, correct_count, len(questions),
-        json.dumps(answers), spent
-    )
-    await state.clear()
-
-    res_text = (
-        f"🏁 <b>Test yakunlandi!</b>\n\n"
-        f"✅ To‘g‘ri: <b>{correct_count} / {len(questions)}</b>\n"
-        f"📊 Natija: <b>{percent}%</b>\n"
-        f"⏱ Sarflangan vaqt: <b>{spent // 60} daq {spent % 60} son</b>\n"
-    )
-    if mistakes:
-        res_text += "\n❌ <b>Xatolar tahlili:</b>\n" + "\n".join(mistakes[:20])
-    else:
-        res_text += "\n🎉 Barakalla! Barcha savollarga to‘g‘ri javob berdingiz!"
-
-    await call.message.edit_text(res_text, parse_mode="HTML", reply_markup=main_menu(call.from_user.id))
-
-
-@dp.callback_query(F.data == "my_results")
-async def cb_my_results(call: CallbackQuery):
-    rows = db.get_user_results(call.from_user.id)
-    if not rows:
-        return await call.answer("Siz hali test ishlamagansiz.", show_alert=True)
-    text = "📊 <b>Oxirgi natijalaringiz:</b>\n\n"
-    for r in rows:
-        text += f"• <b>{r['title']}</b>: {r['correct_count']}/{r['total_count']} ({r['percent']}%) — {r['finished_at']}\n"
-    await call.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Ortga", callback_data="home")]]
-    ))
-
-
-# ----------------- ADMIN PANEL -----------------
-@dp.callback_query(F.data == "admin_panel")
-async def cb_admin(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        return
-    await state.clear()
-    await call.message.edit_text("⚙️ <b>Admin Panel</b>", parse_mode="HTML", reply_markup=admin_menu())
-
-
-@dp.callback_query(F.data == "adm_stats")
-async def cb_adm_stats(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        return
-    users, tests, results = db.get_stats()
-    await call.message.edit_text(
-        f"📊 <b>Bot statistikasi</b>\n\n"
-        f"👥 Foydalanuvchilar: <b>{users}</b>\n"
-        f"📋 Testlar soni: <b>{tests}</b>\n"
-        f"✅ Ishlangan testlar: <b>{results}</b>",
-        parse_mode="HTML",
-        reply_markup=admin_menu()
-    )
-
-
-@dp.callback_query(F.data == "adm_add_test")
-async def cb_adm_add_test(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        return
-    await state.set_state(AddTestState.waiting_title)
-    await call.message.edit_text("Yangi test <b>nomini</b> yuboring (masalan: <i>Matematika 1-test</i>):", parse_mode="HTML")
-
-
-@dp.message(AddTestState.waiting_title)
-async def msg_test_title(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.update_data(title=message.text.strip())
-    await state.set_state(AddTestState.waiting_time)
-    await message.answer("Test uchun <b>vaqt limitini</b> daqiqada kiriting (masalan: <code>30</code>, cheksiz bo‘lsa <code>0</code>):", parse_mode="HTML")
-
-
-@dp.message(AddTestState.waiting_time)
-async def msg_test_time(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID or not message.text.isdigit():
-        return await message.answer("Faqat raqam kiriting (masalan: 30 yoki 0).")
-    await state.update_data(time_limit=int(message.text))
-    await state.set_state(AddTestState.waiting_attempts)
-    await message.answer("Har bir foydalanuvchi uchun <b>urinishlar sonini</b> kiriting (masalan: <code>1</code>, cheksiz bo‘lsa <code>0</code>):", parse_mode="HTML")
-
-
-@dp.message(AddTestState.waiting_attempts)
-async def msg_test_attempts(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID or not message.text.isdigit():
-        return await message.answer("Faqat raqam kiriting (masalan: 1 yoki 0).")
-    await state.update_data(max_attempts=int(message.text))
-    await state.set_state(AddTestState.waiting_questions)
-    await message.answer(
-        "Endi savollarni quyidagi formatda bitta xabarda yuboring "
-        "(har bir savol orasida bo‘sh qator qoldiring):\n\n"
-        "<code>2+2 nechaga teng?\nA) 3\nB) 4\nC) 5\nD) 6\nJavob: B\n\n"
-        "O‘zbekiston poytaxti?\nA) Samarqand\nB) Buxoro\nC) Toshkent\nD) Xiva\nJavob: C</code>",
-        parse_mode="HTML"
-    )
-
-
-@dp.message(AddTestState.waiting_questions)
-async def msg_test_questions(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    data = await state.get_data()
-    title = data["title"]
-    blocks = [b.strip() for b in message.text.strip().split("\n\n") if b.strip()]
-
-    test_id = db.create_test(title, data["time_limit"], data["max_attempts"])
-    added = 0
-    for block in blocks:
-        lines = [l.strip() for l in block.splitlines() if l.strip()]
-        if len(lines) < 6:
-            continue
-        q_text = lines[0]
-        opt_a = lines[1][2:].strip() if lines[1][:2].upper() in ("A)", "A.") else lines[1]
-        opt_b = lines[2][2:].strip() if lines[2][:2].upper() in ("B)", "B.") else lines[2]
-        opt_c = lines[3][2:].strip() if lines[3][:2].upper() in ("C)", "C.") else lines[3]
-        opt_d = lines[4][2:].strip() if lines[4][:2].upper() in ("D)", "D.") else lines[4]
-        correct = lines[5].split(":")[-1].strip().upper()
-        if correct in ("A", "B", "C", "D"):
-            db.add_question(test_id, q_text, opt_a, opt_b, opt_c, opt_d, correct)
-            added += 1
-
-    await state.clear()
-    await message.answer(
-        f"✅ <b>{title}</b> testi yaratildi!\nQo‘shilgan savollar: <b>{added} ta</b>.",
-        parse_mode="HTML",
-        reply_markup=admin_menu()
-    )
-
-
-@dp.callback_query(F.data == "adm_tests")
-async def cb_adm_tests(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        return
-    tests = db.get_all_tests()
-    if not tests:
-        return await call.answer("Hali test yo‘q.", show_alert=True)
-    kb = []
-    for t in tests:
-        status = "🟢" if t["is_active"] else "🔴"
-        kb.append([
-            InlineKeyboardButton(text=f"{status} {t['title']} ({t['q_count']})", callback_data=f"adm_tog:{t['id']}"),
-            InlineKeyboardButton(text="🗑", callback_data=f"adm_del:{t['id']}"),
+            for test in tests:
+                status = "Faol" if test["is_active"] else "Nofaol"
+                kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(
+                        text="⏸ Faollikni almashtirish",
+                        callback_data=f"toggle_{test['id']}"
+                    )],
+                    [InlineKeyboardButton(
+                        text="🗑 O‘chirish",
+                        callback_data=f"delete_{test['id']}"
+                    )]
+                ])
+                await call.message.answer(
+                    f"#{test['id']} — {test['title']}\n"
+                    f"Savollar: {test['q_count']} | Holat: {status}",
+                    reply_markup=kb
+                )
+    elif action == "adm_rankings":
+        tests = db.get_all_tests()
+        if not tests:
+            await call.message.answer("Reyting uchun testlar yo‘q.")
+        else:
+            buttons = [[InlineKeyboardButton(
+                text=f"#{t['id']} {t['title'][:35]}",
+                callback_data=f"rank_{t['id']}"
+            )] for t in tests]
+            await call.message.answer("Reytingini ko‘rish uchun testni tanlang:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    elif action == "adm_users":
+        users = db.get_all_users()
+        if not users:
+            await call.message.answer("Obunachilar yo‘q.")
+        else:
+            await call.message.answer(f"👥 Jami foydalanuvchilar: {len(users)}")
+            for u in users:
+                name = (u["first_name"] or "") + " " + (u["last_name"] or "")
+                await call.message.answer(
+                    f"👤 {name.strip() or u['full_name'] or 'Noma’lum'}\n"
+                    f"📱 {u['phone'] or 'Kiritilmagan'}\n"
+                    f"🆔 {u['user_id']}\n"
+                    f"🔗 @{u['username']}" if u["username"] else
+                    f"👤 {name.strip() or u['full_name'] or 'Noma’lum'}\n"
+                    f"📱 {u['phone'] or 'Kiritilmagan'}\n🆔 {u['user_id']}"
+                )
+    elif action == "adm_stats":
+        users, tests, results = db.get_stats()
+        await call.message.answer(
+            f"📈 Statistika\n\n👥 Foydalanuvchilar: {users}\n"
+            f"📝 Testlar: {tests}\n📊 Topshirilgan testlar: {results}"
+        )
+    elif action == "adm_excel":
+        rows = db.get_all_results()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Natijalar"
+        ws.append(["Ism", "Username", "Telefon", "Telegram ID", "Test",
+                   "To‘g‘ri", "Jami", "Foiz", "Sarflangan soniya",
+                   "Boshlangan vaqt", "Tugagan vaqt", "Urinish"])
+        for r in rows:
+            ws.append([r["full_name"], r["username"], r["phone"], r["user_id"],
+                       r["title"], r["correct_count"], r["total_count"], r["percent"],
+                       r["spent_seconds"], r["started_at"], r["finished_at"],
+                       r["attempt_no"]])
+        file = BytesIO()
+        wb.save(file)
+        file.seek(0)
+        await call.message.answer_document(
+            BufferedInputFile(file.read(), filename="test_natijalari.xlsx")
+        )
+    elif action == "adm_broadcast":
+        await state.set_state(AdminInput.broadcast)
+        await call.message.answer("Yuboriladigan xabar matnini kiriting:")
+    elif action == "adm_ban":
+        await state.set_state(AdminInput.ban_id)
+        await call.message.answer("Bloklash yoki blokdan chiqarish uchun Telegram ID yuboring:")
+    elif action == "adm_channels":
+        channels = db.get_channels()
+        text = "📣 Majburiy kanallar:\n"
+        if channels:
+            for ch in channels:
+                text += f"\n{ch['id']}. {ch['title']} — {ch['chat_id']}"
+        else:
+            text += "\nHozircha kanal qo‘shilmagan."
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Kanal qo‘shish", callback_data="channel_add")],
+            [InlineKeyboardButton(text="➖ Kanalni o‘chirish", callback_data="channel_del")]
         ])
-    kb.append([InlineKeyboardButton(text="⬅️ Ortga", callback_data="admin_panel")])
-    await call.message.edit_text("🟢 = faol, 🔴 = yopiq (ustiga bosib almashtirasiz):", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+        await call.message.answer(text, reply_markup=kb)
+    await call.answer()
 
 
-@dp.callback_query(F.data.startswith("adm_tog:"))
-async def cb_adm_toggle(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
+@dp.callback_query(F.data.startswith("rank_"))
+async def show_ranking(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Reyting faqat admin uchun.", show_alert=True)
         return
-    db.toggle_test(int(call.data.split(":")[1]))
-    await cb_adm_tests(call)
-
-
-@dp.callback_query(F.data.startswith("adm_del:"))
-async def cb_adm_del(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
+    test_id = int(call.data.split("_", 1)[1])
+    test = db.get_test(test_id)
+    if not test:
+        await call.answer("Test topilmadi.", show_alert=True)
         return
-    db.delete_test(int(call.data.split(":")[1]))
-    await call.answer("Test o‘chirildi!")
-    await cb_adm_tests(call)
+    rows = db.get_test_ranking(test_id)
+    if not rows:
+        await call.message.answer(f"🏆 {test['title']}: hali natijalar yo‘q.")
+    else:
+        lines = [f"🏆 {test['title']} reytingi", ""]
+        for i, r in enumerate(rows, 1):
+            name = r["full_name"] or f"ID {r['user_id']}"
+            lines.append(
+                f"{i}. {name} — {r['correct_count']}/{r['total_count']} "
+                f"({r['percent']}%) | {r['spent_seconds']} soniya"
+            )
+            lines.append(f"   Boshladi: {r['started_at'] or '—'}")
+            lines.append(f"   Tugatdi: {r['finished_at'] or '—'}")
+        text = "\n".join(lines)
+        for start in range(0, len(text), 3900):
+            await call.message.answer(text[start:start+3900])
+    await call.answer()
 
 
-@dp.callback_query(F.data == "adm_channels")
-async def cb_adm_channels(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
+@dp.callback_query(F.data.startswith("toggle_"))
+async def toggle_test_callback(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    db.toggle_test(int(call.data.split("_")[1]))
+    await call.answer("Test holati yangilandi.")
+    await call.message.answer("Test holati o‘zgartirildi.")
+
+
+@dp.callback_query(F.data.startswith("delete_"))
+async def delete_test_callback(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    db.delete_test(int(call.data.split("_")[1]))
+    await call.answer("Test o‘chirildi.")
+    await call.message.answer("Test va uning natijalari o‘chirildi.")
+
+
+@dp.callback_query(F.data == "channel_add")
+async def channel_add_callback(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    await state.set_state(AdminInput.channel)
+    await call.message.answer(
+        "Kanal ma’lumotlarini quyidagi ko‘rinishda yuboring:\n"
+        "chat_id | kanal nomi | https://t.me/username"
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "channel_del")
+async def channel_del_callback(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
         return
     channels = db.get_channels()
-    kb = [
-        [InlineKeyboardButton(text=f"🗑 {ch['title']} ({ch['chat_id']})", callback_data=f"adm_ch_del:{ch['id']}")]
-        for ch in channels
-    ]
-    kb.append([InlineKeyboardButton(text="➕ Kanal qo‘shish", callback_data="adm_ch_add")])
-    kb.append([InlineKeyboardButton(text="⬅️ Ortga", callback_data="admin_panel")])
-    await call.message.edit_text("📢 <b>Majburiy obuna kanallari</b>\nO‘chirish uchun kanal ustiga bosing:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    buttons = [[InlineKeyboardButton(
+        text=f"🗑 {ch['title']}", callback_data=f"chdel_{ch['id']}"
+    )] for ch in channels]
+    if buttons:
+        await call.message.answer("O‘chiriladigan kanalni tanlang:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    else:
+        await call.message.answer("Kanallar mavjud emas.")
+    await call.answer()
 
 
-@dp.callback_query(F.data == "adm_ch_add")
-async def cb_adm_ch_add(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
+@dp.callback_query(F.data.startswith("chdel_"))
+async def channel_delete_callback(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
         return
-    await state.set_state(AddChannelState.waiting_data)
-    await call.message.edit_text(
-        "Kanal ma'lumotini quyidagi formatda yuboring:\n"
-        "<code>@kanal_username | Kanal nomi</code>\n\n"
-        "<i>Eslatma: Bot shu kanalda admin bo‘lishi kerak.</i>",
-        parse_mode="HTML"
+    db.delete_channel(int(call.data.split("_")[1]))
+    await call.answer("Kanal o‘chirildi.")
+    await call.message.answer("Kanal o‘chirildi.")
+
+
+@dp.message(AdminInput.channel)
+async def save_channel_message(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].startswith("https://"):
+        await message.answer("Format noto‘g‘ri. Qayta yuboring: chat_id | nomi | https://t.me/...")
+        return
+    db.add_channel(parts[0], parts[1], parts[2])
+    await state.clear()
+    await message.answer("✅ Kanal saqlandi.", reply_markup=main_keyboard(ADMIN_ID))
+
+
+@dp.message(AdminInput.ban_id)
+async def ban_user_message(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        uid = int(message.text.strip())
+    except (ValueError, AttributeError):
+        await message.answer("Telegram ID raqam bo‘lishi kerak.")
+        return
+    current = db.is_banned(uid)
+    db.set_ban(uid, not current)
+    await state.clear()
+    await message.answer(
+        f"Foydalanuvchi {'blokdan chiqarildi' if current else 'bloklandi'}.",
+        reply_markup=main_keyboard(ADMIN_ID)
     )
 
 
-@dp.message(AddChannelState.waiting_data)
-async def msg_adm_ch_data(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+@dp.message(AdminInput.broadcast)
+async def broadcast_message(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
         return
-    if "|" not in message.text:
-        return await message.answer("Format noto‘g‘ri! Masalan: <code>@Tanqidist | Saidov kanali</code>", parse_mode="HTML")
-    chat_id, title = [p.strip() for p in message.text.split("|", 1)]
-    url = f"https://t.me/{chat_id.lstrip('@')}"
-    db.add_channel(chat_id, title, url)
-    await state.clear()
-    await message.answer(f"✅ Kanal qo‘shildi: <b>{title}</b>", parse_mode="HTML", reply_markup=admin_menu())
-
-
-@dp.callback_query(F.data.startswith("adm_ch_del:"))
-async def cb_adm_ch_del(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        return
-    db.delete_channel(int(call.data.split(":")[1]))
-    await call.answer("Kanal o‘chirildi!")
-    await cb_adm_channels(call)
-
-
-@dp.callback_query(F.data == "adm_ban")
-async def cb_adm_ban(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        return
-    await state.set_state(BanState.waiting_user_id)
-    await call.message.edit_text("Bloklash yoki blokdan chiqarish uchun foydalanuvchi <b>Telegram ID</b> raqamini yuboring:", parse_mode="HTML")
-
-
-@dp.message(BanState.waiting_user_id)
-async def msg_adm_ban(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID or not message.text.isdigit():
-        return await message.answer("To‘g‘ri Telegram ID kiriting.")
-    uid = int(message.text)
-    currently_banned = db.is_banned(uid)
-    db.set_ban(uid, not currently_banned)
-    await state.clear()
-    status = "blokdan chiqarildi ✅" if currently_banned else "bloklandi 🚫"
-    await message.answer(f"Foydalanuvchi <code>{uid}</code> {status}.", parse_mode="HTML", reply_markup=admin_menu())
-
-
-@dp.callback_query(F.data == "adm_export")
-async def cb_adm_export(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        return
-    rows = db.get_all_results()
-    if not rows:
-        return await call.answer("Hali natijalar yo‘q.", show_alert=True)
-
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Natijalar"
-    ws.append(["ID", "Foydalanuvchi", "Username", "Test", "To‘g‘ri", "Jami", "Foiz (%)", "Vaqt (son)", "Sana"])
-    for r in rows:
-        ws.append([
-            r["user_id"], r["full_name"], r["username"], r["title"],
-            r["correct_count"], r["total_count"], r["percent"], r["spent_seconds"], r["finished_at"]
-        ])
-
-    buf = BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    await call.message.answer_document(
-        BufferedInputFile(buf.getvalue(), filename="test_natijalari.xlsx"),
-        caption="📥 Barcha test natijalari (Excel)"
-    )
-
-
-@dp.callback_query(F.data == "adm_broadcast")
-async def cb_adm_broadcast(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        return
-    await state.set_state(BroadcastState.waiting_message)
-    await call.message.edit_text("Barcha foydalanuvchilarga yuboriladigan xabarni yozing:")
-
-
-@dp.message(BroadcastState.waiting_message)
-async def msg_broadcast(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    user_ids = db.get_all_user_ids()
-    sent = 0
-    for uid in user_ids:
+    text = message.text or ""
+    sent, failed = 0, 0
+    for uid in db.get_all_user_ids():
         try:
-            await message.copy_to(uid)
+            await bot.send_message(uid, text)
             sent += 1
         except Exception:
-            pass
+            failed += 1
     await state.clear()
-    await message.answer(f"✅ Xabar <b>{sent} / {len(user_ids)}</b> ta foydalanuvchiga yuborildi.", parse_mode="HTML", reply_markup=admin_menu())
+    await message.answer(f"📢 Xabar yuborildi.\nYetkazildi: {sent}\nXatolik: {failed}",
+                         reply_markup=main_keyboard(ADMIN_ID))
+
+
+@dp.message(CreateTest.title)
+async def create_title(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    title = (message.text or "").strip()
+    if not title:
+        await message.answer("Test nomini kiriting.")
+        return
+    await state.update_data(title=title)
+    await state.set_state(CreateTest.time_limit)
+    await message.answer("Test davomiyligi (daqiqada). Cheklovsiz bo‘lsa 0 yuboring:")
+
+
+@dp.message(CreateTest.time_limit)
+async def create_time(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        value = int(message.text.strip())
+        if value < 0:
+            raise ValueError
+    except Exception:
+        await message.answer("0 yoki musbat butun son kiriting.")
+        return
+    await state.update_data(time_limit=value)
+    await state.set_state(CreateTest.attempts)
+    await message.answer("Har bir foydalanuvchi uchun urinishlar soni. Cheksiz bo‘lsa 0:")
+
+
+@dp.message(CreateTest.attempts)
+async def create_attempts(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        value = int(message.text.strip())
+        if value < 0:
+            raise ValueError
+    except Exception:
+        await message.answer("0 yoki musbat butun son kiriting.")
+        return
+    await state.update_data(attempts=value)
+    await state.set_state(CreateTest.questions)
+    await message.answer(
+        "Savollarni quyidagi formatda yuboring. Har bir savol orasida bo‘sh qator qoldiring:\n\n"
+        "Savol matni\nA) Variant A\nB) Variant B\nC) Variant C\nD) Variant D\nJavob: A"
+    )
+
+
+def parse_questions(raw):
+    blocks = re.split(r"\n\s*\n", raw.strip())
+    parsed = []
+    for block in blocks:
+        lines = [x.strip() for x in block.splitlines() if x.strip()]
+        if len(lines) < 6:
+            raise ValueError("Har bir savolda savol, 4 variant va Javob bo‘lishi kerak.")
+        question = lines[0]
+        options = {}
+        for line in lines[1:]:
+            m = re.match(r"^([ABCD])[\)\.\:\-]\s*(.+)$", line, re.I)
+            if m:
+                options[m.group(1).upper()] = m.group(2).strip()
+        answer_line = next((x for x in lines[1:] if x.lower().startswith(("javob:", "javob "))), "")
+        answer_match = re.search(r"\b([ABCD])\b", answer_line.upper())
+        if set(options) != {"A", "B", "C", "D"} or not answer_match:
+            raise ValueError("Variantlar A-D va Javob: A ko‘rinishida bo‘lishi kerak.")
+        parsed.append((question, options["A"], options["B"], options["C"],
+                       options["D"], answer_match.group(1)))
+    return parsed
+
+
+@dp.message(CreateTest.questions)
+async def create_questions(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        parsed = parse_questions(message.text or "")
+    except ValueError as exc:
+        await message.answer(f"❗ {exc}\n\nFormatni to‘g‘rilab qayta yuboring.")
+        return
+    data = await state.get_data()
+    test_id = db.create_test(data["title"], data["time_limit"], data["attempts"])
+    for q in parsed:
+        db.add_question(test_id, *q)
+    await state.clear()
+    await message.answer(
+        f"✅ Test yaratildi!\nID: {test_id}\nNomi: {data['title']}\n"
+        f"Savollar: {len(parsed)}",
+        reply_markup=main_keyboard(ADMIN_ID)
+    )
+
+
+@dp.message(F.text == "📝 Test ishlash")
+async def list_tests(message: Message, state: FSMContext):
+    if not await ensure_access(message):
+        return
+    tests = db.get_active_tests()
+    if not tests:
+        await message.answer("Hozircha faol testlar mavjud emas.")
+        return
+    buttons = [[InlineKeyboardButton(
+        text=f"{t['title']} ({t['q_count']} savol)",
+        callback_data=f"take_{t['id']}"
+    )] for t in tests]
+    await message.answer("Testni tanlang:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data.startswith("take_"))
+async def take_test(call: CallbackQuery, state: FSMContext):
+    uid = call.from_user.id
+    if not registration_complete(uid) or db.is_banned(uid):
+        await call.answer("Avval ro‘yxatdan o‘ting yoki admin bilan bog‘laning.", show_alert=True)
+        return
+    if not await check_subscriptions(uid):
+        await call.answer("Avval kanallarga obuna bo‘ling.", show_alert=True)
+        return
+    test_id = int(call.data.split("_")[1])
+    test = db.get_test(test_id)
+    if not test or not test["is_active"]:
+        await call.answer("Bu test hozir faol emas.", show_alert=True)
+        return
+    used = db.get_user_attempts(uid, test_id)
+    if test["max_attempts"] and used >= test["max_attempts"]:
+        await call.answer("Urinishlar limitingiz tugagan.", show_alert=True)
+        return
+    questions = db.get_questions(test_id)
+    if not questions:
+        await call.answer("Test savollari topilmadi.", show_alert=True)
+        return
+    started_epoch = time.time()
+    started_at = local_text()
+    await state.set_state(None)
+    await state.update_data(
+        test_id=test_id, questions=[dict(q) for q in questions],
+        answers={}, current=0, started_epoch=started_epoch,
+        started_at=started_at, attempt_no=used + 1,
+        time_limit=int(test["time_limit_min"] or 0)
+    )
+    await call.answer()
+    await send_question(call.message, state)
+
+
+async def send_question(message, state):
+    data = await state.get_data()
+    idx = data["current"]
+    questions = data["questions"]
+    if idx >= len(questions):
+        await finish_test(message, state)
+        return
+    if data["time_limit"] and time.time() - data["started_epoch"] >= data["time_limit"] * 60:
+        await finish_test(message, state, timeout=True)
+        return
+    q = questions[idx]
+    answers = data["answers"]
+    chosen = answers.get(str(q["id"]))
+    options = [
+        ("A", q["opt_a"]), ("B", q["opt_b"]),
+        ("C", q["opt_c"]), ("D", q["opt_d"])
+    ]
+    rows = []
+    for letter, option in options:
+        prefix = "🔘 " if chosen == letter else ""
+        rows.append([InlineKeyboardButton(
+            text=f"{prefix}{letter}) {option}"[:60],
+            callback_data=f"ans_{q['id']}_{letter}"
+        )])
+    nav = []
+    if idx > 0:
+        nav.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data="q_prev"))
+    nav.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data="q_next"))
+    rows.append(nav)
+    rows.append([InlineKeyboardButton(text="✅ Testni yakunlash", callback_data="q_finish")])
+    limit_note = ""
+    if data["time_limit"]:
+        remaining = max(0, int(data["time_limit"] * 60 - (time.time() - data["started_epoch"])))
+        limit_note = f"\n⏳ Qolgan vaqt: {remaining // 60}:{remaining % 60:02d}"
+    text = f"📝 {idx+1}/{len(questions)}-savol\n\n{q['text']}{limit_note}"
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.callback_query(F.data.startswith("ans_"))
+async def answer_question(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "questions" not in data:
+        await call.answer("Faol test topilmadi.", show_alert=True)
+        return
+    _, qid, letter = call.data.split("_")
+    answers = data["answers"]
+    answers[qid] = letter
+    await state.update_data(answers=answers)
+    await call.answer(f"{letter} varianti tanlandi.")
+    await send_question(call.message, state)
+
+
+@dp.callback_query(F.data == "q_prev")
+async def previous_question(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "questions" not in data:
+        await call.answer("Faol test yo‘q.", show_alert=True)
+        return
+    await state.update_data(current=max(0, data["current"] - 1))
+    await call.answer()
+    await send_question(call.message, state)
+
+
+@dp.callback_query(F.data == "q_next")
+async def next_question(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "questions" not in data:
+        await call.answer("Faol test yo‘q.", show_alert=True)
+        return
+    if data["time_limit"] and time.time() - data["started_epoch"] >= data["time_limit"] * 60:
+        await finish_test(call.message, state, timeout=True)
+        await call.answer()
+        return
+    await state.update_data(current=min(len(data["questions"]) - 1, data["current"] + 1))
+    await call.answer()
+    await send_question(call.message, state)
+
+
+@dp.callback_query(F.data == "q_finish")
+async def finish_callback(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "questions" not in data:
+        await call.answer("Faol test yo‘q.", show_alert=True)
+        return
+    await call.answer()
+    await finish_test(call.message, state)
+
+
+async def finish_test(message, state, timeout=False):
+    data = await state.get_data()
+    if "questions" not in data:
+        return
+    questions = data["questions"]
+    answers = data["answers"]
+    correct = 0
+    detail = []
+    for q in questions:
+        selected = answers.get(str(q["id"]), "")
+        is_correct = selected == q["correct"].upper()
+        if is_correct:
+            correct += 1
+        detail.append({
+            "question_id": q["id"], "selected": selected,
+            "correct": q["correct"].upper(), "is_correct": is_correct
+        })
+    spent = max(0, int(time.time() - data["started_epoch"]))
+    percent = db.save_result(
+        message.chat.id, data["test_id"], correct, len(questions),
+        json.dumps(detail, ensure_ascii=False), spent,
+        data["started_at"], data["attempt_no"]
+    )
+    test = db.get_test(data["test_id"])
+    await state.clear()
+    status = "\n⏰ Vaqt tugagani sababli yakunlandi." if timeout else ""
+    await message.answer(
+        f"✅ Test yakunlandi!{status}\n\n"
+        f"📝 Test: {test['title']}\n"
+        f"🎯 To‘g‘ri javoblar: {correct}/{len(questions)}\n"
+        f"📊 Natija: {percent}%\n"
+        f"⏱ Sarflangan vaqt: {spent // 60} daqiqa {spent % 60} soniya\n"
+        f"🕒 Boshlangan: {data['started_at']}\n"
+        f"🕒 Tugagan: {local_text()}",
+        reply_markup=main_keyboard(message.chat.id)
+    )
+
+
+@dp.message(F.text == "📊 Mening natijalarim")
+async def my_results(message: Message):
+    if not await ensure_access(message):
+        return
+    rows = db.get_user_results(message.from_user.id)
+    if not rows:
+        await message.answer("Siz hali test topshirmagansiz.")
+        return
+    lines = ["📊 Sizning so‘nggi natijalaringiz:\n"]
+    for r in rows:
+        lines.append(
+            f"📝 {r['title']}\n"
+            f"🎯 {r['correct_count']}/{r['total_count']} — {r['percent']}%\n"
+            f"⏱ {r['spent_seconds']} soniya | {r['finished_at']}\n"
+        )
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("cancel"))
+async def cancel_cmd(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Amal bekor qilindi.", reply_markup=main_keyboard(message.from_user.id))
 
 
 async def main():
+    if not BOT_TOKEN or BOT_TOKEN == "BU_YERGA_BOT_TOKEN":
+        raise RuntimeError("BOT_TOKEN ni environment variable yoki kod ichida kiriting.")
     db.init_db()
+    print("Testşunos Bot ishga tushdi...")
     await dp.start_polling(bot)
 
 
