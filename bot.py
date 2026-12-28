@@ -25,8 +25,8 @@ from reportlab.pdfgen import canvas
 
 import database as db
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "BU_YERGA_BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "123456789"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9203642186:AAH04oTriPbP4GiYRY-Bkho-S5N2OrNAgEA")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "5607350126"))
 CERT_MIN_PERCENT = 70
 PAGE_SIZE = 20
 
