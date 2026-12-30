@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+import random
 from io import BytesIO
 from datetime import datetime, timezone, timedelta
 
@@ -28,12 +29,12 @@ import database as db
 # SOZLAMALAR
 # ==================================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9203642186:AAH04oTriPbP4GiYRY-Bkho-S5N2OrNAgEA")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9203642186:AAH04oTriPbP4GiYRY-Bkho-S5N2OrNAgEA").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5607350126"))
 
 UZ_TZ = timezone(timedelta(hours=5))
 
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher(storage=MemoryStorage())
 
 active_timers = {}
@@ -65,6 +66,7 @@ class CreateTest(StatesGroup):
     title = State()
     time_limit = State()
     attempts = State()
+    cooldown = State()
     questions = State()
 
 
@@ -72,6 +74,9 @@ class AdminInput(StatesGroup):
     ban_id = State()
     channel = State()
     broadcast = State()
+    target_user = State()
+    private_message = State()
+    support_message = State()
 
 
 # ==================================================
@@ -81,7 +86,8 @@ class AdminInput(StatesGroup):
 def main_keyboard(user_id):
     rows = [
         [KeyboardButton(text="📝 Test ishlash")],
-        [KeyboardButton(text="📊 Mening natijalarim")]
+        [KeyboardButton(text="📊 Mening natijalarim")],
+        [KeyboardButton(text="✉️ Adminga murojaat")]
     ]
 
     if is_admin(user_id):
@@ -101,7 +107,8 @@ def admin_keyboard():
         [InlineKeyboardButton(text="👥 Obunachilar", callback_data="adm_users")],
         [InlineKeyboardButton(text="📈 Statistika", callback_data="adm_stats")],
         [InlineKeyboardButton(text="📥 Excel eksport", callback_data="adm_excel")],
-        [InlineKeyboardButton(text="📢 Xabar yuborish", callback_data="adm_broadcast")],
+        [InlineKeyboardButton(text="📢 Ommaviy xabar", callback_data="adm_broadcast")],
+        [InlineKeyboardButton(text="👤 Bitta foydalanuvchiga xabar", callback_data="adm_private")],
         [InlineKeyboardButton(text="🚫 Bloklash", callback_data="adm_ban")],
         [InlineKeyboardButton(text="📣 Majburiy kanallar", callback_data="adm_channels")]
     ])
@@ -295,6 +302,17 @@ async def reg_phone(message: Message, state: FSMContext):
     )
 
     await state.clear()
+
+    user_data = db.get_user(message.from_user.id)
+    await bot.send_message(ADMIN_ID,
+        "🆕 YANGI FOYDALANUVCHI RO‘YXATDAN O‘TDI\n\n"
+        f"Ism: {user_data['first_name']}\n"
+        f"Familiya: {user_data['last_name']}\n"
+        f"Telefon: {user_data['phone']}\n"
+        f"Telegram ID: {message.from_user.id}\n"
+        f"Username: @{message.from_user.username or 'mavjud emas'}\n"
+        f"Sana: {user_data['joined_at']}"
+    )
 
     if not await check_subscriptions(message.from_user.id):
         await ask_subscription(message)
@@ -490,7 +508,11 @@ async def admin_callbacks(call: CallbackQuery, state: FSMContext):
 
     elif action == "adm_broadcast":
         await state.set_state(AdminInput.broadcast)
-        await call.message.answer("Yuboriladigan xabarni kiriting:")
+        await call.message.answer("Barcha foydalanuvchilarga yuboriladigan matn, rasm yoki faylni yuboring:")
+
+    elif action == "adm_private":
+        await state.set_state(AdminInput.target_user)
+        await call.message.answer("Xabar yuboriladigan foydalanuvchining Telegram ID raqamini kiriting:")
 
     elif action == "adm_ban":
         await state.set_state(AdminInput.ban_id)
@@ -721,6 +743,61 @@ async def ban_user_message(message: Message, state: FSMContext):
 
 
 # ==================================================
+# SHAXSIY XABAR VA FOYDALANUVCHI MUROJAATI
+# ==================================================
+
+@dp.message(AdminInput.target_user)
+async def private_target(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        uid = int((message.text or "").strip())
+    except ValueError:
+        await message.answer("Telegram ID raqamini kiriting.")
+        return
+    user = db.get_user(uid)
+    if not user:
+        await message.answer("Bu ID bo‘yicha foydalanuvchi topilmadi.")
+        return
+    await state.update_data(target_uid=uid)
+    await state.set_state(AdminInput.private_message)
+    await message.answer(f"Tanlandi: {user['first_name'] or ''} {user['last_name'] or ''}\nEndi yuboriladigan xabarni kiriting:")
+
+@dp.message(AdminInput.private_message)
+async def private_send(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    data = await state.get_data()
+    try:
+        await bot.copy_message(data['target_uid'], message.chat.id, message.message_id)
+        await message.answer("Xabar foydalanuvchiga yuborildi.")
+    except Exception as exc:
+        await message.answer(f"Xabar yuborilmadi: {exc}")
+    await state.clear()
+
+@dp.message(F.text == "✉️ Adminga murojaat")
+async def support_start(message: Message, state: FSMContext):
+    if not registration_complete(message.from_user.id):
+        await message.answer("Avval ro‘yxatdan o‘ting.")
+        return
+    await state.set_state(AdminInput.support_message)
+    await message.answer("Murojaatingizni yozing. Xabaringiz administratorga yuboriladi:")
+
+@dp.message(AdminInput.support_message)
+async def support_send(message: Message, state: FSMContext):
+    user = db.get_user(message.from_user.id)
+    await bot.copy_message(ADMIN_ID, message.chat.id, message.message_id)
+    await bot.send_message(ADMIN_ID,
+        "📩 YANGI MUROJAAT\n"
+        f"F.I.Sh.: {user['first_name']} {user['last_name']}\n"
+        f"Telefon: {user['phone']}\n"
+        f"Telegram ID: {message.from_user.id}\n"
+        f"Username: @{message.from_user.username or 'mavjud emas'}\n\n"
+        f"Javob berish uchun admin paneldagi shaxsiy xabar bo‘limidan foydalaning.")
+    await state.clear()
+    await message.answer("Murojaatingiz adminga yuborildi.", reply_markup=main_keyboard(message.from_user.id))
+
+# ==================================================
 # XABAR YUBORISH
 # ==================================================
 
@@ -740,7 +817,7 @@ async def broadcast_message(message: Message, state: FSMContext):
 
     for uid in db.get_all_user_ids():
         try:
-            await bot.send_message(uid, text)
+            await bot.copy_message(uid, message.chat.id, message.message_id)
             sent += 1
         except Exception:
             failed += 1
@@ -819,8 +896,20 @@ async def create_attempts(message: Message, state: FSMContext):
         return
 
     await state.update_data(attempts=value)
-    await state.set_state(CreateTest.questions)
+    await state.set_state(CreateTest.cooldown)
+    await message.answer("Qayta urinish oralig‘ini soatlarda kiriting (0 — cheklov yo‘q):")
 
+@dp.message(CreateTest.cooldown)
+async def create_cooldown(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id): return
+    try:
+        value=int((message.text or "").strip())
+        if value < 0: raise ValueError
+    except ValueError:
+        await message.answer("0 yoki musbat butun son kiriting.")
+        return
+    await state.update_data(cooldown=value)
+    await state.set_state(CreateTest.questions)
     await message.answer(
         "Savollarni quyidagi formatda yuboring.\n"
         "Har bir savol orasida bo‘sh qator qoldiring:\n\n"
@@ -908,7 +997,8 @@ async def create_questions(message: Message, state: FSMContext):
     test_id = db.create_test(
         data["title"],
         data["time_limit"],
-        data["attempts"]
+        data["attempts"],
+        data.get("cooldown", 0)
     )
 
     for question in parsed:
@@ -933,29 +1023,37 @@ async def create_questions(message: Message, state: FSMContext):
 async def list_tests(message: Message, state: FSMContext):
     if not await ensure_access(message, state):
         return
+    await show_test_page(message, message.from_user.id, 0)
 
-    tests = db.get_active_tests()
-
+async def show_test_page(message, user_id, page):
+    tests = list(reversed(db.get_active_tests()))
     if not tests:
         await message.answer("Hozirda faol testlar mavjud emas.")
         return
+    page_size = 20
+    total_pages = (len(tests) + page_size - 1) // page_size
+    page = max(0, min(page, total_pages - 1))
+    part = tests[page * page_size:(page + 1) * page_size]
+    buttons = []
+    for idx, t in enumerate(part, start=page * page_size + 1):
+        used = db.get_user_attempts(user_id, t['id'])
+        mark = "✅" if used else "🆕"
+        buttons.append([InlineKeyboardButton(text=f"{mark} {idx}. {t['title'][:42]} ({t['q_count']} savol)", callback_data=f"take_{t['id']}")])
+    nav=[]
+    if page > 0: nav.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"tests_page_{page-1}"))
+    if page < total_pages - 1: nav.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"tests_page_{page+1}"))
+    if nav: buttons.append(nav)
+    await message.answer(f"TESTLAR RO‘YXATI\n\nJami: {len(tests)} ta test\nSahifa: {page+1}/{total_pages}\n\nIshlamoqchi bo‘lgan testingizni tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
-    buttons = [
-        [InlineKeyboardButton(
-            text=f"{t['title']} ({t['q_count']} savol)",
-            callback_data=f"take_{t['id']}"
-        )]
-        for t in tests
-    ]
-
-    await message.answer(
-        "TESTLAR RO‘YXATI\n\n"
-        "Ishlamoqchi bo‘lgan testingizni tanlang:",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=buttons
-        )
-    )
-
+@dp.callback_query(F.data.startswith("tests_page_"))
+async def tests_page_callback(call: CallbackQuery):
+    if not await check_subscriptions(call.from_user.id):
+        await call.answer("Avval kanallarga obuna bo‘ling.", show_alert=True)
+        return
+    page=int(call.data.rsplit("_",1)[1])
+    await call.message.delete()
+    await show_test_page(call.message, call.from_user.id, page)
+    await call.answer()
 
 # ==================================================
 # TESTNI BOSHLASH
@@ -985,19 +1083,40 @@ async def take_test(call: CallbackQuery, state: FSMContext):
         return
 
     used = db.get_user_attempts(uid, test_id)
+    cooldown = int(test["cooldown_hours"] or 0)
+    last = db.get_last_attempt(uid, test_id)
+    if cooldown and last:
+        from datetime import datetime, timedelta
+        try:
+            last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UZ_TZ)
+            remaining = int((last_dt + timedelta(hours=cooldown) - local_now()).total_seconds())
+            if remaining > 0:
+                await call.answer(f"Qayta urinish uchun {remaining//3600} soat {(remaining%3600)//60} daqiqa kuting.", show_alert=True)
+                return
+        except ValueError:
+            pass
 
-    if test["max_attempts"] and used >= test["max_attempts"]:
+    counted = db.get_attempts_in_window(uid, test_id, cooldown) if cooldown else used
+    if test["max_attempts"] and counted >= test["max_attempts"]:
         await call.answer(
             "Urinishlar limitingiz tugagan.",
             show_alert=True
         )
         return
 
-    questions = db.get_questions(test_id)
+    questions = [dict(q) for q in db.get_questions(test_id)]
 
     if not questions:
         await call.answer("Savollar topilmadi.", show_alert=True)
         return
+
+    random.shuffle(questions)
+    for q in questions:
+        original = q["correct"].upper()
+        opts = [("A", q["opt_a"]), ("B", q["opt_b"]), ("C", q["opt_c"]), ("D", q["opt_d"])]
+        random.shuffle(opts)
+        q["correct"] = next(letter for letter, (old_letter, _) in zip("ABCD", opts) if old_letter == original)
+        q["opt_a"], q["opt_b"], q["opt_c"], q["opt_d"] = [value for _, value in opts]
 
     await state.clear()
 
@@ -1317,12 +1436,7 @@ async def finish_test(message: Message, state: FSMContext, timeout=False):
         if is_correct:
             correct += 1
 
-        detail.append({
-            "question_id": q["id"],
-            "selected": selected,
-            "correct": q["correct"].upper(),
-            "is_correct": is_correct
-        })
+        detail.append({"question_id": q["id"], "answered": bool(selected)})
 
     total = len(questions)
     wrong = total - correct
@@ -1441,6 +1555,8 @@ async def main():
     if not BOT_TOKEN or BOT_TOKEN == "BU_YERGA_BOT_TOKEN":
         raise RuntimeError("BOT_TOKEN ni kiriting.")
 
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN muhit o‘zgaruvchisiga yangi tokenni kiriting.")
     db.init_db()
 
     print("TESTŞUNOS ishga tushdi.")
@@ -1450,3 +1566,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
