@@ -56,6 +56,7 @@ def init_db():
             title TEXT NOT NULL,
             time_limit_min INTEGER DEFAULT 0,
             max_attempts INTEGER DEFAULT 0,
+            cooldown_hours INTEGER DEFAULT 0,
             is_active INTEGER DEFAULT 1,
             created_at TEXT
         );
@@ -97,6 +98,7 @@ def init_db():
             ("users", "phone", "TEXT DEFAULT ''"),
             ("results", "started_at", "TEXT DEFAULT ''"),
             ("results", "attempt_no", "INTEGER DEFAULT 1"),
+            ("tests", "cooldown_hours", "INTEGER DEFAULT 0"),
         ]
 
         for table, column, definition in migrations:
@@ -260,21 +262,23 @@ def delete_channel(ch_id):
 # TESTLAR
 # =====================================
 
-def create_test(title, time_limit_min=0, max_attempts=0):
+def create_test(title, time_limit_min=0, max_attempts=0, cooldown_hours=0):
     with get_conn() as conn:
         cur = conn.execute("""
             INSERT INTO tests (
                 title,
                 time_limit_min,
                 max_attempts,
+                cooldown_hours,
                 is_active,
                 created_at
             )
-            VALUES (?, ?, ?, 1, ?)
+            VALUES (?, ?, ?, ?, 1, ?)
         """, (
             title,
             time_limit_min,
             max_attempts,
+            cooldown_hours,
             now_text()
         ))
 
@@ -400,6 +404,28 @@ def get_questions(test_id):
 # =====================================
 # URINISHLAR
 # =====================================
+
+def get_attempts_in_window(user_id, test_id, hours):
+    if not hours:
+        return get_user_attempts(user_id, test_id)
+    cutoff = (datetime.now(UZ_TZ) - timedelta(hours=int(hours))).strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        row = conn.execute("""
+            SELECT COUNT(*) FROM results
+            WHERE user_id = ? AND test_id = ? AND finished_at >= ?
+        """, (user_id, test_id, cutoff)).fetchone()
+        return int(row[0])
+
+
+def get_last_attempt(user_id, test_id):
+    with get_conn() as conn:
+        row = conn.execute("""
+            SELECT finished_at FROM results
+            WHERE user_id = ? AND test_id = ?
+            ORDER BY id DESC LIMIT 1
+        """, (user_id, test_id)).fetchone()
+        return row[0] if row else None
+
 
 def get_user_attempts(user_id, test_id):
     with get_conn() as conn:
