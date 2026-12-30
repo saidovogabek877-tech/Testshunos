@@ -388,32 +388,22 @@ async def admin_callbacks(call: CallbackQuery, state: FSMContext):
 
     elif action == "adm_tests":
         tests = db.get_all_tests()
-
         if not tests:
-            await call.message.answer("Testlar mavjud emas.")
+            await call.message.answer("📚 Hozircha testlar mavjud emas.")
         else:
-            for test in tests:
-                status = "Faol" if test["is_active"] else "Nofaol"
-
-                keyboard = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(
-                            text="Faollikni o‘zgartirish",
-                            callback_data=f"toggle_{test['id']}"
-                        )],
-                        [InlineKeyboardButton(
-                            text="Testni o‘chirish",
-                            callback_data=f"delete_{test['id']}"
-                        )]
-                    ]
-                )
-
-                await call.message.answer(
-                    f"{test['title']}\n"
-                    f"Savollar: {test['q_count']}\n"
-                    f"Holat: {status}",
-                    reply_markup=keyboard
-                )
+            lines = [f"📚 TESTLARNI BOSHQARISH | Jami: {len(tests)} ta", ""]
+            buttons = []
+            for i, test in enumerate(tests, 1):
+                status = "🟢 Faol" if test["is_active"] else "⏸ Nofaol"
+                lines.append(f"{i}. {test['title']} — {test['q_count']} savol — {status} (ID: {test['id']})")
+                buttons.append([
+                    InlineKeyboardButton(text=f"{i}. {test['title'][:24]} · {'⏸' if test['is_active'] else '▶️'}", callback_data=f"toggle_{test['id']}"),
+                    InlineKeyboardButton(text="🗑", callback_data=f"delete_{test['id']}")
+                ])
+            text_out = "\n".join(lines)
+            if len(text_out) > 3900:
+                text_out = text_out[:3850] + "\n\n⚠️ Ro‘yxat Telegram xabar hajmi chegarasiga yetdi. Testlarni qisqaroq nomlash tavsiya etiladi."
+            await call.message.answer(text_out, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
     elif action == "adm_rankings":
         tests = db.get_all_tests()
@@ -438,29 +428,30 @@ async def admin_callbacks(call: CallbackQuery, state: FSMContext):
 
     elif action == "adm_users":
         users = db.get_all_users()
-
-        await call.message.answer(
-            f"Jami foydalanuvchilar: {len(users)}"
-        )
-
-        for u in users:
-            name = (
-                f"{u['first_name'] or ''} "
-                f"{u['last_name'] or ''}"
-            ).strip()
-
-            username = (
-                f"@{u['username']}"
-                if u["username"] else "Mavjud emas"
-            )
-
-            await call.message.answer(
-                f"F.I.Sh.: {name or 'Noma’lum'}\n"
-                f"Telefon: {u['phone'] or 'Kiritilmagan'}\n"
-                f"Telegram ID: {u['user_id']}\n"
-                f"Username: {username}\n"
-                f"Holat: {'Bloklangan' if u['is_banned'] else 'Faol'}"
-            )
+        if not users:
+            await call.message.answer("👥 Hozircha obunachilar mavjud emas.")
+        else:
+            lines = [f"👥 OBUNACHILAR RO‘YXATI | Jami: {len(users)} nafar", ""]
+            for i, u in enumerate(users, 1):
+                name = f"{u['first_name'] or ''} {u['last_name'] or ''}".strip() or "Noma’lum"
+                username = f"@{u['username']}" if u['username'] else "—"
+                status = "🚫 Bloklangan" if u['is_banned'] else "🟢 Faol"
+                lines.append(f"{i}. {name} | {u['phone'] or 'Tel. yo‘q'} | ID: {u['user_id']} | {username} | {status}")
+            output = "\n".join(lines)
+            if len(output) <= 4000:
+                await call.message.answer(output)
+            else:
+                # Telegram bitta matnli xabar uchun 4096 belgilik limit qo‘yadi.
+                # Ro‘yxat limitdan oshsa, bir xabarda ixcham ko‘rinishda faqat asosiy ma’lumotlar beriladi.
+                compact = [f"👥 OBUNACHILAR | Jami: {len(users)}", ""]
+                for i, u in enumerate(users, 1):
+                    name = f"{u['first_name'] or ''} {u['last_name'] or ''}".strip() or "Noma’lum"
+                    compact.append(f"{i}. {name} — ID: {u['user_id']}")
+                output = "\n".join(compact)
+                if len(output) <= 4000:
+                    await call.message.answer(output)
+                else:
+                    await call.message.answer(f"👥 Jami obunachilar: {len(users)} nafar. Ro‘yxat juda katta bo‘lgani sababli Telegramning 4096 belgilik bitta xabar chegarasiga sig‘maydi. Excel eksport orqali to‘liq ro‘yxatni olish mumkin.")
 
     elif action == "adm_stats":
         users, tests, results = db.get_stats()
@@ -923,51 +914,60 @@ async def create_cooldown(message: Message, state: FSMContext):
 
 
 def parse_questions(raw):
-    blocks = re.split(r"\n\s*\n", raw.strip())
+    """Raqamlangan yoki bo‘sh qator bilan ajratilgan testlarni o‘qiydi."""
+    if not raw or not raw.strip():
+        raise ValueError("Savollar matni bo‘sh. Savollarni yuboring.")
+
+    # Telegram matnida uchrashi mumkin bo‘lgan Markdown va satr oxiri \\\ belgilarini tozalash.
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"\\\\\s*(?=\n|$)", "", text)
+
+    # **1. Savol** ko‘rinishidagi raqamlangan savollarni alohida bloklarga ajratish.
+    starts = list(re.finditer(r"(?m)^\s*(?:\*\*)?\s*\d+\s*[.)]\s*", text))
+    if starts:
+        blocks = []
+        for i, match in enumerate(starts):
+            block_end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+            block = text[match.start():block_end].strip()
+            # Blok boshidagi raqamni olib tashlaymiz.
+            block = re.sub(r"^\s*(?:\*\*)?\s*\d+\s*[.)]\s*", "", block, count=1)
+            blocks.append(block)
+    else:
+        blocks = [b for b in re.split(r"\n\s*\n", text.strip()) if b.strip()]
+
     parsed = []
+    for number, block in enumerate(blocks, start=1):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
 
-    for block in blocks:
-        lines = [
-            x.strip()
-            for x in block.splitlines()
-            if x.strip()
-        ]
-
-        if len(lines) < 6:
-            raise ValueError(
-                "Har bir savolda savol, 4 variant va javob bo‘lishi kerak."
-            )
-
-        question = lines[0]
+        # Savol matnidagi qalin Markdown belgilarini olib tashlash.
+        question = re.sub(r"^\*\*(.*?)\*\*$", r"\1", lines[0]).strip()
         options = {}
+        answer_match = None
 
         for line in lines[1:]:
-            match = re.match(
-                r"^([ABCD])[\)\.\:\-]\s*(.+)$",
-                line,
-                re.I
-            )
+            clean = line.strip().replace("\\", "")
+            option_match = re.match(r"^\s*([ABCD])\s*[).:\-]\s*(.+?)\s*$", clean, re.I)
+            if option_match:
+                key = option_match.group(1).upper()
+                if key in options:
+                    raise ValueError(f"{number}-savolda {key} varianti takrorlangan.")
+                options[key] = option_match.group(2).strip().strip("*")
+                continue
 
-            if match:
-                options[match.group(1).upper()] = match.group(2).strip()
-
-        answer_line = next(
-            (
-                x for x in lines[1:]
-                if x.lower().startswith(("javob:", "javob "))
-            ),
-            ""
-        )
-
-        answer_match = re.search(
-            r"\b([ABCD])\b",
-            answer_line.upper()
-        )
+            if clean.lower().startswith("javob"):
+                found = re.search(r"(?:javob\s*:\s*|javob\s+)([ABCD])\b", clean, re.I)
+                if found:
+                    answer_match = found.group(1).upper()
 
         if set(options) != {"A", "B", "C", "D"} or not answer_match:
-            raise ValueError(
-                "Variantlar A-D va Javob: A ko‘rinishida bo‘lishi kerak."
-            )
+            missing = [key for key in "ABCD" if key not in options]
+            detail = f" Yetishmayotgan variantlar: {', '.join(missing)}." if missing else " To‘g‘ri javob (Javob: A) ko‘rsatilmagan."
+            raise ValueError(f"{number}-savol to‘liq emas.{detail}")
+
+        if not question:
+            raise ValueError(f"{number}-savol matni kiritilmagan.")
 
         parsed.append((
             question,
@@ -975,8 +975,11 @@ def parse_questions(raw):
             options["B"],
             options["C"],
             options["D"],
-            answer_match.group(1)
+            answer_match
         ))
+
+    if not parsed:
+        raise ValueError("Savollar aniqlanmadi. Formatni tekshirib qayta yuboring.")
 
     return parsed
 
